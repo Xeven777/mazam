@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/fp-core", "crates/fp-cli", "crates/fp-server"]
+# Add "crates/fp-wasm" only after the server works
+
+[workspace.package]
+edition = "2024"
+authors = ["Anish Biswas"]
+description = "Mazam is Shazam but with a M"

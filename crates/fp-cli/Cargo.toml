@@ -1,0 +1,14 @@
+[package]
+name = "fp-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1.8.9"
+fp-core = { path = "../fp-core" }
+redb = "5.0.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+# mp3/aac codecs, isomp4 container (m4a), flac, mkv container (webm),
+# ogg container + vorbis codec. (Opus has no Symphonia decoder in 0.6.1 ->
+# ffmpeg fallback in main.rs.)
+symphonia = { version = "0.6.1", features = ["mp3", "aac", "isomp4", "flac", "mkv", "ogg", "vorbis"] }
