@@ -230,6 +230,52 @@ fn candidate_json(m: &fp_core::Match, names: &HashMap<u32, String>) -> Value {
     })
 }
 
+/// VAD-gated fingerprint + rank for a sample buffer. None = too little
+/// audio, too quiet, or spectrally flat (hiss) — caller treats as quiet.
+async fn analyze_and_rank(
+    state: &Arc<AppState>,
+    samples: &[f32],
+) -> Option<(Vec<fp_core::Match>, HashMap<u32, String>)> {
+    if samples.len() < 8192 || fp_core::rms(samples) < fp_core::MIN_RMS {
+        return None;
+    }
+    let buf = samples.to_vec();
+    let fps = tokio::task::spawn_blocking(move || {
+        let spec = fp_core::spectrogram(&buf);
+        if !fp_core::signal_in_spectrogram(&spec) {
+            return Vec::new();
+        }
+        fp_core::fingerprints_at_offsets(&buf, fp_core::QUERY_OFFSETS)
+    })
+    .await
+    .ok()?;
+    if fps.is_empty() {
+        return None;
+    }
+    let db = state.db.lock().unwrap();
+    let ranked = fp_core::rank_matches(&db, &fps);
+    let names = state.names.lock().unwrap().clone();
+    Some((ranked, names))
+}
+
+/// Top-n candidates with duplicate songs (neighbouring offset bins of the
+/// same song) removed, keeping each song's best bin.
+fn top_candidates(ranked: &[fp_core::Match], names: &HashMap<u32, String>, n: usize) -> Vec<Value> {
+    let mut seen: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for m in ranked {
+        if seen.contains(&m.song_id) {
+            continue;
+        }
+        seen.push(m.song_id);
+        out.push(candidate_json(m, names));
+        if out.len() >= n {
+            break;
+        }
+    }
+    out
+}
+
 async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let mut samples: Vec<f32> = Vec::new();
     let cap = SAMPLE_RATE * MAX_MATCH_SECONDS;
@@ -250,32 +296,33 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     samples.push(f32::from_le_bytes(chunk.try_into().unwrap()));
                 }
                 if samples.len() >= cap {
-                    // Final check on the capped buffer, then give up politely.
+                    // Too much audio: final ranked candidates, then give up.
                     samples.truncate(cap);
+                    let candidates = analyze_and_rank(&state, &samples)
+                        .await
+                        .map(|(r, n)| top_candidates(&r, &n, 5))
+                        .unwrap_or_default();
                     let _ = socket
-                        .send(Message::Text(json!({"type":"no_match","reason":"timeout","elapsed_ms":elapsed_ms(&samples)}).to_string().into()))
+                        .send(Message::Text(json!({"type":"no_match","reason":"timeout","elapsed_ms":elapsed_ms(&samples),"candidates":candidates}).to_string().into()))
                         .await;
                     break;
                 }
                 if samples.len() < 8192 {
                     continue;
                 }
-                let buf = samples.clone();
-                let fps = match tokio::task::spawn_blocking(move || {
-                    let spec = fp_core::spectrogram(&buf);
-                    let peaks = fp_core::peaks(&spec, 1.0);
-                    fp_core::fingerprints(&peaks)
-                })
-                .await
-                {
-                    Ok(f) => f,
-                    Err(_) => continue,
-                };
-                let (ranked, names) = {
-                    let db = state.db.lock().unwrap();
-                    let ranked = fp_core::rank_matches(&db, &fps);
-                    let names = state.names.lock().unwrap().clone();
-                    (ranked, names)
+                // VAD gate (Item 48): silence/hiss never reaches the
+                // matcher, and the buffer is cleared so noise before the
+                // song starts can't pollute fingerprints.
+                let Some((ranked, names)) = analyze_and_rank(&state, &samples).await else {
+                    samples.clear();
+                    if socket
+                        .send(Message::Text(json!({"type":"quiet"}).to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 };
                 let Some(best) = ranked.first() else {
                     continue;
@@ -283,12 +330,12 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 let accepted = best.score >= fp_core::MIN_MATCH_SCORE
                     && best.score >= fp_core::MIN_WIN_MARGIN * best.runner_up;
                 let payload = if accepted {
-                    json!({"type":"match","elapsed_ms":elapsed_ms(&samples),"match":candidate_json(best,&names)})
+                    json!({"type":"match","elapsed_ms":elapsed_ms(&samples),"match":candidate_json(best,&names),"candidates":top_candidates(&ranked,&names,5)})
                 } else {
                     json!({
                         "type":"progress",
                         "elapsed_ms":elapsed_ms(&samples),
-                        "candidates": ranked.iter().take(3).map(|m| candidate_json(m,&names)).collect::<Vec<_>>(),
+                        "candidates": top_candidates(&ranked,&names,3),
                     })
                 };
                 let is_match = accepted;
@@ -300,8 +347,12 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 }
             }
             Message::Text(t) if t.as_str() == "stop" => {
+                let candidates = analyze_and_rank(&state, &samples)
+                    .await
+                    .map(|(r, n)| top_candidates(&r, &n, 5))
+                    .unwrap_or_default();
                 let _ = socket
-                    .send(Message::Text(json!({"type":"no_match","reason":"stopped"}).to_string().into()))
+                    .send(Message::Text(json!({"type":"no_match","reason":"stopped","candidates":candidates}).to_string().into()))
                     .await;
                 break;
             }

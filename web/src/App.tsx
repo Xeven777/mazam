@@ -27,6 +27,8 @@ export function App() {
   const [statusText, setStatusText] = useState("Pick a source and press Listen, or upload a song below.")
   const [progress, setProgress] = useState<Candidate | null>(null)
   const [match, setMatch] = useState<Candidate | null>(null)
+  const [candidates, setCandidates] = useState<Candidate[]>([])
+  const [closeMatches, setCloseMatches] = useState(false)
   const [source, setSource] = useState<Source>("mic")
   const [uploading, setUploading] = useState(false)
   const [lyrics, setLyrics] = useState<LyricCue[]>([])
@@ -104,12 +106,18 @@ export function App() {
     cleanupCapture()
     setMatch(null)
     setProgress(null)
+    setCandidates([])
+    setCloseMatches(false)
     setStatus("listening")
     setStatusText(source === "mic" ? "Listening to your microphone…" : "Listening to tab/system audio…")
     try {
       const stream =
         source === "mic"
-          ? await navigator.mediaDevices.getUserMedia({ audio: true })
+          ? await navigator.mediaDevices.getUserMedia({
+              // Music, not voice: Chrome's default noise suppression treats
+              // music as noise, and AGC pumping distorts peaks badly.
+              audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+            })
           : await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true })
       streamRef.current = stream
       const ctx = new AudioContext({ sampleRate: SAMPLE_RATE })
@@ -126,18 +134,32 @@ export function App() {
         } catch {
           return
         }
-        if (msg.type === "progress") {
+        if (msg.type === "quiet") {
+          setProgress(null)
+        } else if (msg.type === "progress") {
           setProgress(msg.candidates[0] ?? null)
         } else if (msg.type === "match") {
           cleanupCapture()
           setMatch(msg.match)
+          setCandidates(msg.candidates?.length ? msg.candidates : [msg.match])
+          // Large gap to the runner-up -> confident single answer.
+          // Small gap -> present the list as close matches (user picks).
+          setCloseMatches(msg.match.score < 1.5 * msg.match.runner_up)
           setStatus("matched")
           setStatusText("Matched!")
           playFrom(msg.match.song_id, msg.match.offset_ms, msg.match.title)
         } else if (msg.type === "no_match") {
           cleanupCapture()
           setStatus("nomatch")
-          setStatusText(`No match (${msg.reason ?? "unknown song"}) — try a longer listen or a quieter room.`)
+          const cands = msg.candidates ?? []
+          setCandidates(cands)
+          if (cands.length > 0) {
+            setMatch(null)
+            setCloseMatches(true)
+            setStatusText("No confident match — closest possibilities are shown on the right.")
+          } else {
+            setStatusText(`No match (${msg.reason ?? "unknown song"}) — try a longer listen or a quieter room.`)
+          }
         }
       }
       ws.onerror = () => {
@@ -158,7 +180,13 @@ export function App() {
         pendingLenRef.current += e.inputBuffer.length
         while (pendingLenRef.current >= CHUNK_SAMPLES) {
           const chunk = takeSamples(CHUNK_SAMPLES)
-          socket.send(chunk.buffer)
+          // Energy gate (Item 48): don't stream silence/room hiss at the
+          // server at all. The server's spectral VAD is the authority;
+          // this just saves bandwidth and dead air.
+          let sumSq = 0
+          for (let i = 0; i < chunk.length; i++) sumSq += chunk[i] * chunk[i]
+          const rms = Math.sqrt(sumSq / chunk.length)
+          if (rms >= 0.0025) socket.send(chunk.buffer)
         }
       }
       src.connect(proc)
@@ -301,11 +329,15 @@ export function App() {
         <div className="flex flex-col gap-6">
           <Card>
             <CardHeader>
-              <CardTitle>{match ? match.title : "Nothing matched yet"}</CardTitle>
+              <CardTitle>
+                {closeMatches ? "These are some close matches…" : match ? match.title : "Nothing matched yet"}
+              </CardTitle>
               <CardDescription>
-                {match
-                  ? `Match at ${fmtMs(match.offset_ms)} · score ${match.score} · runner-up ${match.runner_up}`
-                  : "Play a clip with Listen — the winning song lands here, seeked to the exact spot."}
+                {closeMatches
+                  ? "No single winner stood out — tap one to play it from its matched spot."
+                  : match
+                    ? `Match at ${fmtMs(match.offset_ms)} · score ${match.score} · runner-up ${match.runner_up}`
+                    : "Play a clip with Listen — the winning song lands here, seeked to the exact spot."}
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-4">
@@ -315,6 +347,33 @@ export function App() {
                 className="w-full"
                 onTimeUpdate={(e) => setNowSec(e.currentTarget.currentTime)}
               />
+              {candidates.length > 1 && (
+                <div className="flex flex-col gap-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {closeMatches ? "Close matches:" : "Also possible:"}
+                  </p>
+                  {candidates.map((c) => {
+                    const selected =
+                      match?.song_id === c.song_id && Math.round(match.offset_ms) === Math.round(c.offset_ms)
+                    return (
+                      <button
+                        key={`${c.song_id}-${Math.round(c.offset_ms)}`}
+                        className={`flex items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent ${selected ? "bg-accent font-medium" : ""}`}
+                        onClick={() => {
+                          setMatch(c)
+                          setCloseMatches(false)
+                          playFrom(c.song_id, c.offset_ms, c.title)
+                        }}
+                      >
+                        <span className="truncate">{c.title}</span>
+                        <span className="shrink-0 text-muted-foreground">
+                          {fmtMs(c.offset_ms)} · {c.score}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
               <div className="max-h-64 overflow-y-auto rounded-md border p-3">
                 {lyrics.length === 0 ? (
                   <p className="text-sm text-muted-foreground">No synced lyrics found for this track.</p>
@@ -358,6 +417,8 @@ export function App() {
                         score: 0,
                         runner_up: 0,
                       })
+                      setCandidates([])
+                      setCloseMatches(false)
                       playFrom(t.song_id, 0, t.title)
                     }}
                   >

@@ -15,9 +15,10 @@ export interface Candidate {
 }
 
 export type WsMsg =
+  | { type: "quiet" }
   | { type: "progress"; elapsed_ms: number; candidates: Candidate[] }
-  | { type: "match"; elapsed_ms: number; match: Candidate }
-  | { type: "no_match"; reason?: string; elapsed_ms?: number }
+  | { type: "match"; elapsed_ms: number; match: Candidate; candidates: Candidate[] }
+  | { type: "no_match"; reason?: string; elapsed_ms?: number; candidates?: Candidate[] }
 
 export interface CreatedTrack {
   song_id: number

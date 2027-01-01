@@ -4,7 +4,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use fp_cli::decode::analyze;
+use fp_cli::decode::{analyze, analyze_clip};
 use fp_cli::store;
 
 fn name_of(path: &Path) -> String {
@@ -171,7 +171,7 @@ fn library_mode(dir: &Path, clips: &[PathBuf]) {
     let mut measured_p95 = false;
     for clip_path in clips {
         let cname = name_of(clip_path);
-        let clip = match analyze(clip_path) {
+        let clip = match analyze_clip(clip_path) {
             Ok(a) => a,
             Err(e) => {
                 println!("{cname}: ERROR {e}");
@@ -269,7 +269,7 @@ fn main() {
     }
 
     // Match mode: index args[1] as song 1, recognize args[2] as the clip.
-    let clip = match analyze(Path::new(&args[2])) {
+    let clip = match analyze_clip(Path::new(&args[2])) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}");

@@ -125,11 +125,25 @@ pub struct Analysis {
 
 /// Full chain for one file: decode -> resample -> Fn1 -> Fn2 -> Fn3.
 pub fn analyze(path: &Path) -> Result<Analysis, Box<dyn Error>> {
+    analyze_with(path, false)
+}
+
+/// Like `analyze`, but fingerprints are merged over QUERY_OFFSETS
+/// sub-hop shifts — for query clips only, never for indexing.
+pub fn analyze_clip(path: &Path) -> Result<Analysis, Box<dyn Error>> {
+    analyze_with(path, true)
+}
+
+fn analyze_with(path: &Path, query_offsets: bool) -> Result<Analysis, Box<dyn Error>> {
     let (raw, rate) = decode_mono(path)?;
     let samples = fp_core::resample_to_11025(&raw, rate);
     let spec = fp_core::spectrogram(&samples);
     let peaks = fp_core::peaks(&spec, 1.0);
-    let fingerprints = fp_core::fingerprints(&peaks);
+    let fingerprints = if query_offsets {
+        fp_core::fingerprints_at_offsets(&samples, fp_core::QUERY_OFFSETS)
+    } else {
+        fp_core::fingerprints(&peaks)
+    };
     Ok(Analysis {
         frames: spec.len(),
         duration_ms: raw.len() as i64 * 1000 / rate.max(1) as i64,
