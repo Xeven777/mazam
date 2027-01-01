@@ -1,11 +1,14 @@
+use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::{ApiError, AppState, err};
 
@@ -182,10 +185,77 @@ pub(crate) async fn create_track_upload(
     Err(err(StatusCode::BAD_REQUEST, "no file field named 'file'"))
 }
 
+fn content_type_for(path: &str) -> &'static str {
+    match PathBuf::from(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("webm") => "audio/webm",
+        Some("ogg") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("m4a") | Some("mp4") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Parse a single HTTP byte range header (e.g. `bytes=0-1023`, `bytes=500-`,
+/// `bytes=-500`) against `total` file length.
+/// Returns:
+/// - `Ok(Some((start, end)))` inclusive byte range
+/// - `Ok(None)` if header is absent or unsupported (serve full 200)
+/// - `Err(())` if the requested byte range is unsatisfiable (serve 416)
+fn parse_byte_range(header_val: &str, total: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header_val.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    // Only handle single byte ranges; ignore multi-range lists.
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return Err(());
+    };
+    if total == 0 {
+        return Err(());
+    }
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix: u64 = end_str.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let len = suffix.min(total);
+        Ok(Some((total - len, total - 1)))
+    } else {
+        let start: u64 = start_str.parse().map_err(|_| ())?;
+        if start >= total {
+            return Err(());
+        }
+        let end = if end_str.is_empty() {
+            total - 1
+        } else {
+            let parsed: u64 = end_str.parse().map_err(|_| ())?;
+            if parsed < start {
+                return Err(());
+            }
+            parsed.min(total - 1)
+        };
+        Ok(Some((start, end)))
+    }
+}
+
 pub(crate) async fn get_audio(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<u32>,
-) -> Result<impl IntoResponse, ApiError> {
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let source_path = {
         let store = state.store.lock().unwrap();
         match store.get_track(id) {
@@ -194,21 +264,97 @@ pub(crate) async fn get_audio(
             Err(e) => return Err(err(StatusCode::INTERNAL_SERVER_ERROR, e)),
         }
     };
-    let bytes = tokio::fs::read(&source_path)
+    let mut file = tokio::fs::File::open(&source_path)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let content_type = match PathBuf::from(&source_path)
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .as_deref()
+    let total = file
+        .metadata()
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .len();
+    let content_type = content_type_for(&source_path);
+
+    let range = match headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
     {
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("webm") => "video/webm",
-        Some("ogg") => "audio/ogg",
-        Some("flac") => "audio/flac",
-        Some("m4a") => "audio/mp4",
-        _ => "application/octet-stream",
+        Some(raw) => match parse_byte_range(raw, total) {
+            Ok(r) => r,
+            Err(()) => {
+                let res = Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .body(Body::empty())
+                    .unwrap()
+                    .into_response();
+                return Ok(res);
+            }
+        },
+        None => None,
     };
-    Ok(([("content-type", content_type)], bytes))
+
+    if let Some((start, end)) = range {
+        let len = end - start + 1;
+        file.seek(SeekFrom::Start(start))
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut buf = Vec::with_capacity(len as usize);
+        file.take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let res = Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+            .header(header::CONTENT_LENGTH, buf.len().to_string())
+            .body(Body::from(buf))
+            .unwrap()
+            .into_response();
+        return Ok(res);
+    }
+
+    let mut buf = Vec::with_capacity(total as usize);
+    file.read_to_end(&mut buf)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let res = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, buf.len().to_string())
+        .body(Body::from(buf))
+        .unwrap()
+        .into_response();
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_byte_range;
+
+    #[test]
+    fn parses_standard_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Ok(Some((0, 99))));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Ok(Some((500, 999))));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), Ok(Some((800, 999))));
+        assert_eq!(parse_byte_range("bytes=0-5000", 1000), Ok(Some((0, 999))));
+        assert_eq!(parse_byte_range("bytes=-5000", 1000), Ok(Some((0, 999))));
+    }
+
+    #[test]
+    fn rejects_invalid_or_out_of_bounds_ranges() {
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), Err(()));
+        assert_eq!(parse_byte_range("bytes=500-400", 1000), Err(()));
+        assert_eq!(parse_byte_range("bytes=-0", 1000), Err(()));
+        assert_eq!(parse_byte_range("bytes=0-0", 0), Err(()));
+    }
+
+    #[test]
+    fn ignores_non_byte_or_multi_ranges() {
+        assert_eq!(parse_byte_range("items=0-5", 1000), Ok(None));
+        assert_eq!(parse_byte_range("bytes=0-1, 4-5", 1000), Ok(None));
+    }
 }

@@ -19,6 +19,19 @@ fn query_threads() -> usize {
         .min(4)
 }
 
+/// Eval cadence in newly received samples (~500 ms @ 11025 Hz) so the
+/// candidate race and histogram update smoothly every half second.
+const EVAL_STEP_SAMPLES: usize = 5512;
+const XRAY_MAX_PEAKS: usize = 160;
+const XRAY_MAX_PAIRS: usize = 80;
+const XRAY_MAX_HIST_BINS: usize = 28;
+
+struct AnalysisResult {
+    ranked: Vec<fp_core::Match>,
+    frames: usize,
+    peaks: Vec<fp_core::Peak>,
+}
+
 /// VAD-gated fingerprint + rank for a sample buffer. Takes ownership
 /// of the buffer (no clone into spawn_blocking) and returns it for
 /// reuse. `None` = too little audio, too quiet, or spectrally flat
@@ -26,21 +39,59 @@ fn query_threads() -> usize {
 async fn analyze_and_rank(
     state: &Arc<AppState>,
     samples: Vec<f32>,
-) -> (Option<Vec<fp_core::Match>>, Vec<f32>) {
+) -> (Option<AnalysisResult>, Vec<f32>) {
     if samples.len() < 8192 || fp_core::rms(&samples) < fp_core::MIN_RMS {
         return (None, samples);
     }
     let db = Arc::clone(&state.db);
     let threads = query_threads();
     let joined = tokio::task::spawn_blocking(move || {
-        let ranked = fp_cli::decode::query_fingerprints(&samples, threads).map(|fps| {
-            let db = db.lock().unwrap();
-            fp_core::rank_matches(&db, &fps)
+        let result = fp_cli::decode::query_analysis(&samples, threads).map(|analysis| {
+            let ranked = {
+                let db = db.lock().unwrap();
+                fp_core::rank_matches(&db, &analysis.fingerprints)
+            };
+            AnalysisResult {
+                ranked,
+                frames: analysis.frames,
+                peaks: analysis.peaks,
+            }
         });
-        (ranked, samples)
+        (result, samples)
     })
     .await;
     joined.unwrap_or((None, Vec::new()))
+}
+
+/// Build compact Engine X-Ray telemetry (recent constellation peaks,
+/// anchor->target pairs, and top offset histogram bins) from the
+/// analysis that just ran — zero extra FFT or matching work.
+fn xray_json(result: &AnalysisResult, base_frames: i64, elapsed_ms: usize) -> Value {
+    let start = result.peaks.len().saturating_sub(XRAY_MAX_PEAKS);
+    let recent_peaks = &result.peaks[start..];
+    let peaks_json: Vec<[u32; 2]> = recent_peaks.iter().map(|p| [p.frame, p.bin as u32]).collect();
+    let pairs_json = fp_core::fingerprint_pairs(recent_peaks, XRAY_MAX_PAIRS);
+
+    let leader_id = result.ranked.first().map(|m| m.song_id);
+    let mut histogram: Vec<Value> = Vec::with_capacity(XRAY_MAX_HIST_BINS);
+    for m in result.ranked.iter().take(XRAY_MAX_HIST_BINS) {
+        let offset_ms = (fp_core::frames_to_ms(m.offset_frames - base_frames) + elapsed_ms as f64)
+            .max(0.0);
+        histogram.push(json!({
+            "song_id": m.song_id,
+            "offset_ms": offset_ms,
+            "score": m.score,
+            "is_leader": Some(m.song_id) == leader_id,
+        }));
+    }
+
+    json!({
+        "frames": result.frames,
+        "num_bins": fp_core::NUM_BINS,
+        "peaks": peaks_json,
+        "pairs": pairs_json,
+        "histogram": histogram,
+    })
 }
 
 /// Top-n candidates with duplicate songs (neighbouring offset bins of the
@@ -85,7 +136,7 @@ fn candidate_json_at(
             .filter(|s| !s.is_empty())
             .cloned()
             .unwrap_or_default(),
-        "offset_ms": fp_core::frames_to_ms(m.offset_frames - base_frames) + elapsed_ms as f64,
+        "offset_ms": (fp_core::frames_to_ms(m.offset_frames - base_frames) + elapsed_ms as f64).max(0.0),
         "score": m.score,
         "runner_up": m.runner_up,
     })
@@ -98,9 +149,6 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
     // tracks how many frames were drained so reported offsets stay
     // relative to the start of the stream.
     let mut base_frames: i64 = 0;
-    // Re-evaluation throttle: analysis re-fingerprints the whole buffer,
-    // so run it at most once per 8192 newly received samples (~0.74 s)
-    // instead of on every binary message, however small.
     let mut total_received: usize = 0;
     let mut next_eval_at: usize = 8192;
     let cap = SAMPLE_RATE * MAX_MATCH_SECONDS;
@@ -113,15 +161,20 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     base_frames as usize * fp_core::HOP + samples.len(),
                     fp_core::SAMPLE_RATE,
                 );
-                let (ranked, _) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
-                let candidates = ranked
-                    .map(|r| {
-                        top_candidates(&r, &state.names.lock().unwrap(), 5, base_frames, elapsed)
-                    })
-                    .unwrap_or_default();
+                let (result, _) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
+                let (candidates, xray) = match result {
+                    Some(res) => {
+                        let names = state.names.lock().unwrap();
+                        (
+                            top_candidates(&res.ranked, &names, 5, base_frames, elapsed),
+                            Some(xray_json(&res, base_frames, elapsed)),
+                        )
+                    }
+                    None => (Vec::new(), None),
+                };
                 let _ = socket
                     .send(Message::Text(
-                        json!({"type":"no_match","reason":"timeout","candidates":candidates})
+                        json!({"type":"no_match","reason":"timeout","elapsed_ms":elapsed,"candidates":candidates,"xray":xray})
                             .to_string()
                             .into(),
                     ))
@@ -144,13 +197,13 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 if samples.len() < 8192 || total_received < next_eval_at {
                     continue;
                 }
-                next_eval_at = total_received + 8192;
+                next_eval_at = total_received + EVAL_STEP_SAMPLES;
                 // VAD gate (Item 48): silence/hiss never reaches the
                 // matcher, and the buffer is cleared so noise before the
                 // song starts can't pollute fingerprints.
-                let (ranked, buf) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
+                let (result, buf) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
                 samples = buf;
-                let Some(ranked) = ranked else {
+                let Some(result) = result else {
                     samples.clear();
                     base_frames = 0;
                     if socket
@@ -162,7 +215,7 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     }
                     continue;
                 };
-                let Some(best) = ranked.first() else {
+                let Some(best) = result.ranked.first() else {
                     continue;
                 };
                 let accepted = best.is_accepted();
@@ -172,13 +225,21 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                 );
                 let payload_text = {
                     let names = state.names.lock().unwrap();
+                    let xray = xray_json(&result, base_frames, elapsed);
                     let payload = if accepted {
-                        json!({"type":"match","elapsed_ms":elapsed,"match":candidate_json_at(best,&names,base_frames,elapsed),"candidates":top_candidates(&ranked,&names,5,base_frames,elapsed)})
+                        json!({
+                            "type": "match",
+                            "elapsed_ms": elapsed,
+                            "match": candidate_json_at(best, &names, base_frames, elapsed),
+                            "candidates": top_candidates(&result.ranked, &names, 5, base_frames, elapsed),
+                            "xray": xray,
+                        })
                     } else {
                         json!({
-                            "type":"progress",
-                            "elapsed_ms":elapsed,
-                            "candidates": top_candidates(&ranked,&names,3,base_frames,elapsed),
+                            "type": "progress",
+                            "elapsed_ms": elapsed,
+                            "candidates": top_candidates(&result.ranked, &names, 5, base_frames, elapsed),
+                            "xray": xray,
                         })
                     };
                     payload.to_string()
@@ -199,15 +260,20 @@ async fn handle_match_socket(mut socket: WebSocket, state: Arc<AppState>) {
                     base_frames as usize * fp_core::HOP + samples.len(),
                     fp_core::SAMPLE_RATE,
                 );
-                let (ranked, _) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
-                let candidates = ranked
-                    .map(|r| {
-                        top_candidates(&r, &state.names.lock().unwrap(), 5, base_frames, elapsed)
-                    })
-                    .unwrap_or_default();
+                let (result, _) = analyze_and_rank(&state, std::mem::take(&mut samples)).await;
+                let (candidates, xray) = match result {
+                    Some(res) => {
+                        let names = state.names.lock().unwrap();
+                        (
+                            top_candidates(&res.ranked, &names, 5, base_frames, elapsed),
+                            Some(xray_json(&res, base_frames, elapsed)),
+                        )
+                    }
+                    None => (Vec::new(), None),
+                };
                 let _ = socket
                     .send(Message::Text(
-                        json!({"type":"no_match","reason":"stopped","candidates":candidates})
+                        json!({"type":"no_match","reason":"stopped","elapsed_ms":elapsed,"candidates":candidates,"xray":xray})
                             .to_string()
                             .into(),
                     ))

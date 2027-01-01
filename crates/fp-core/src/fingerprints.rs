@@ -117,6 +117,39 @@ pub fn fingerprints(peaks: &[Peak]) -> Vec<(u64, u32)> {
     fingerprints_with(peaks, false)
 }
 
+/// Extract anchor->target peak coordinate links `[anchor_frame, anchor_bin,
+/// target_frame, target_bin]` for X-Ray constellation visualization, using
+/// the same fan-out window (`TARGETS_PER_ANCHOR`, `MAX_DELTA`) as `fingerprints`.
+pub fn fingerprint_pairs(peaks: &[Peak], max_pairs: usize) -> Vec<[u32; 4]> {
+    let mut out = Vec::with_capacity(max_pairs.min(peaks.len().saturating_mul(2)));
+    'outer: for (i, anchor) in peaks.iter().enumerate() {
+        let mut count = 0;
+        for target in &peaks[i + 1..] {
+            if count >= TARGETS_PER_ANCHOR {
+                break;
+            }
+            let delta = target.frame.wrapping_sub(anchor.frame);
+            if delta == 0 {
+                continue;
+            }
+            if delta > MAX_DELTA {
+                break;
+            }
+            out.push([
+                anchor.frame,
+                anchor.bin as u32,
+                target.frame,
+                target.bin as u32,
+            ]);
+            count += 1;
+            if out.len() >= max_pairs {
+                break 'outer;
+            }
+        }
+    }
+    out
+}
+
 /// Sample offsets (all < HOP) at which query audio is additionally
 /// analyzed for fingerprinting (Item 44 experiment). A clip starting
 /// between hop boundaries otherwise puts peaks on different frames than

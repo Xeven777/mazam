@@ -199,15 +199,21 @@ pub fn analyze_query_samples(samples: &[f32], gate: bool, threads: usize) -> Que
     }
 }
 
-/// Fingerprints for a live query buffer, or `None` when it is too
-/// short, too quiet, or spectrally flat (no signal worth matching).
-/// This is the WS matcher's analysis step.
-pub fn query_fingerprints(samples: &[f32], threads: usize) -> Option<Vec<(u64, u32)>> {
+/// Full query analysis (frames, peaks, fingerprints) for a live query
+/// buffer, or `None` when it is too short, too quiet, or spectrally flat.
+pub fn query_analysis(samples: &[f32], threads: usize) -> Option<QueryAnalysis> {
     if samples.len() < 8192 || fp_core::rms(samples) < fp_core::MIN_RMS {
         return None;
     }
     let analysis = analyze_query_samples(samples, true, threads);
-    (!analysis.fingerprints.is_empty()).then_some(analysis.fingerprints)
+    (!analysis.fingerprints.is_empty()).then_some(analysis)
+}
+
+/// Fingerprints for a live query buffer, or `None` when it is too
+/// short, too quiet, or spectrally flat (no signal worth matching).
+/// This is the WS matcher's analysis step.
+pub fn query_fingerprints(samples: &[f32], threads: usize) -> Option<Vec<(u64, u32)>> {
+    query_analysis(samples, threads).map(|a| a.fingerprints)
 }
 
 fn analyze_with(path: &Path, query_offsets: bool) -> Result<Analysis, Box<dyn Error>> {

@@ -1,7 +1,7 @@
 use crate::spectrogram::{WINDOW, spectrogram};
 /// Minimum RMS level for signal to be considered (about -54 dBFS).
 /// Below this the buffer is silence/room hiss, never a match attempt.
-pub const MIN_RMS: f32 = 0.002;
+pub const MIN_RMS: f32 = 0.001;
 /// Minimum median peak/mean bin-magnitude ratio for signal. Calibrated
 /// on measured frames: white hiss ~2.8, real music 13.7–58 (sine ~227).
 /// (Spectral flatness was tried first and calibrated out: dense EDM
