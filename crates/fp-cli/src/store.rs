@@ -16,6 +16,38 @@ const POSTINGS: TableDefinition<u64, Vec<u8>> = TableDefinition::new("postings")
 
 type Res<T> = Result<T, Box<dyn Error>>;
 
+/// Columns describing a track row, in `TrackInfo` field order.
+const TRACK_COLS: &str = "song_id, title, duration_ms, source_path, fingerprint_count";
+
+fn track_from_row(r: &rusqlite::Row) -> rusqlite::Result<TrackInfo> {
+    Ok(TrackInfo {
+        song_id: r.get::<_, i64>(0)? as u32,
+        title: r.get(1)?,
+        duration_ms: r.get(2)?,
+        source_path: r.get(3)?,
+        fingerprint_count: r.get(4)?,
+    })
+}
+
+/// Append one posting `(song_id, anchor_frame)` as 8 little-endian bytes.
+fn push_posting(buf: &mut Vec<u8>, song_id: u32, frame: u32) {
+    buf.extend_from_slice(&song_id.to_le_bytes());
+    buf.extend_from_slice(&frame.to_le_bytes());
+}
+
+/// Decode a posting list packed by `push_posting`.
+fn decode_postings(bytes: &[u8]) -> Vec<(u32, u32)> {
+    bytes
+        .chunks_exact(8)
+        .map(|c| {
+            (
+                u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                u32::from_le_bytes(c[4..8].try_into().unwrap()),
+            )
+        })
+        .collect()
+}
+
 /// One row of the `tracks` table (metadata API for fp-server).
 pub struct TrackInfo {
     pub song_id: u32,
@@ -101,19 +133,10 @@ impl Store {
 
     /// One track's metadata row, if that song_id exists.
     pub fn get_track(&self, song_id: u32) -> Res<Option<TrackInfo>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT song_id, title, duration_ms, source_path, fingerprint_count
-             FROM tracks WHERE song_id = ?1",
-        )?;
-        match stmt.query_row(params![song_id], |r| {
-            Ok(TrackInfo {
-                song_id: r.get::<_, i64>(0)? as u32,
-                title: r.get(1)?,
-                duration_ms: r.get(2)?,
-                source_path: r.get(3)?,
-                fingerprint_count: r.get(4)?,
-            })
-        }) {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TRACK_COLS} FROM tracks WHERE song_id = ?1"
+        ))?;
+        match stmt.query_row(params![song_id], track_from_row) {
             Ok(t) => Ok(Some(t)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(Box::new(e)),
@@ -122,19 +145,10 @@ impl Store {
 
     /// All tracks' metadata, oldest first (library listing for the UI).
     pub fn list_tracks(&self) -> Res<Vec<TrackInfo>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT song_id, title, duration_ms, source_path, fingerprint_count
-             FROM tracks ORDER BY song_id",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(TrackInfo {
-                song_id: r.get::<_, i64>(0)? as u32,
-                title: r.get(1)?,
-                duration_ms: r.get(2)?,
-                source_path: r.get(3)?,
-                fingerprint_count: r.get(4)?,
-            })
-        })?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {TRACK_COLS} FROM tracks ORDER BY song_id"))?;
+        let rows = stmt.query_map([], track_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -153,16 +167,20 @@ impl Store {
         self.conn.execute(
             "INSERT INTO tracks(title, duration_ms, source_path, file_hash, fingerprint_count)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![title, duration_ms, source_path, file_hash, fingerprints.len() as i64],
+            params![
+                title,
+                duration_ms,
+                source_path,
+                file_hash,
+                fingerprints.len() as i64
+            ],
         )?;
         let song_id = self.conn.last_insert_rowid() as u32;
 
         // Group this song's postings per hash, packed 8 bytes each.
         let mut grouped: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for &(hash, frame) in fingerprints {
-            let e = grouped.entry(hash).or_default();
-            e.extend_from_slice(&song_id.to_le_bytes());
-            e.extend_from_slice(&frame.to_le_bytes());
+            push_posting(grouped.entry(hash).or_default(), song_id, frame);
         }
         let write: Res<()> = (|| {
             let txn = self.redb.begin_write()?;
@@ -196,18 +214,16 @@ impl Store {
             let (hash_guard, guard) = item?;
             let hash = hash_guard.value();
             let v = guard.value();
-            for chunk in v.chunks_exact(8) {
-                let song_id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-                let frame = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            for (song_id, frame) in decode_postings(&v) {
                 db.add_posting(hash, song_id, frame);
             }
         }
         let mut names = vec![String::new()];
         let mut by_hash: HashMap<String, u32> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT song_id, title, file_hash FROM tracks ORDER BY song_id",
-            )?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT song_id, title, file_hash FROM tracks ORDER BY song_id")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -233,16 +249,7 @@ impl Store {
         let txn = self.redb.begin_read()?;
         let table = txn.open_table(POSTINGS)?;
         match table.get(hash)? {
-            Some(g) => Ok(g
-                .value()
-                .chunks_exact(8)
-                .map(|c| {
-                    (
-                        u32::from_le_bytes(c[0..4].try_into().unwrap()),
-                        u32::from_le_bytes(c[4..8].try_into().unwrap()),
-                    )
-                })
-                .collect()),
+            Some(g) => Ok(decode_postings(&g.value())),
             None => Ok(Vec::new()),
         }
     }
@@ -258,7 +265,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut st = Store::open(&dir).unwrap();
         let fps = [(111u64, 10u32), (111, 20), (222, 5)];
-        let id = st.index_song("abc123", "/music/a.mp3", "a.mp3", 1000, &fps).unwrap();
+        let id = st
+            .index_song("abc123", "/music/a.mp3", "a.mp3", 1000, &fps)
+            .unwrap();
         assert_eq!(id, 1);
         assert_eq!(st.find_by_file_hash("abc123").unwrap(), Some(1));
         assert_eq!(st.find_by_file_hash("nope").unwrap(), None);

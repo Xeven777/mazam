@@ -134,18 +134,99 @@ pub fn analyze_clip(path: &Path) -> Result<Analysis, Box<dyn Error>> {
     analyze_with(path, true)
 }
 
+/// Result of query fingerprinting in-memory samples (see `analyze_query_samples`).
+pub struct QueryAnalysis {
+    pub frames: usize,
+    pub peaks: Vec<fp_core::Peak>,
+    pub fingerprints: Vec<(u64, u32)>,
+}
+
+/// The one query pipeline for raw 11025 Hz mono samples: spectrogram is
+/// computed ONCE and shared by the signal gate, peaks, and the offset-0
+/// fingerprints. Extra sub-hop offsets each get their own
+/// spectrogram/peaks/fingerprints; with `threads > 1` they run in
+/// parallel (scoped threads, joined in offset order so the merged
+/// fingerprint sequence is identical to the serial path).
+/// `gate = true` empties fingerprints when the buffer looks like
+/// silence/hiss (live WS capture); file clips pass `false`.
+/// Callers own the thread budget: pass 1 when already inside a worker
+/// pool (CLI clip loop), `available_parallelism` for a lone query
+/// (WS matcher) — never nest both.
+pub fn analyze_query_samples(samples: &[f32], gate: bool, threads: usize) -> QueryAnalysis {
+    let spec = fp_core::spectrogram(samples);
+    let peaks = fp_core::peaks(&spec, 1.0);
+    let frames = spec.len();
+    let signal = !gate || fp_core::signal_in_spectrogram(&spec);
+    let mut fingerprints = if signal {
+        fp_core::fingerprints(&peaks)
+    } else {
+        Vec::new()
+    };
+    if signal {
+        let offsets: Vec<usize> = fp_core::QUERY_OFFSETS
+            .iter()
+            .copied()
+            .filter(|&off| off != 0)
+            .collect();
+        let at_offset = |off: usize| {
+            if off >= samples.len() {
+                return Vec::new();
+            }
+            let s = fp_core::spectrogram(&samples[off..]);
+            fp_core::fingerprints(&fp_core::peaks(&s, 1.0))
+        };
+        if threads > 1 && offsets.len() > 1 {
+            let parts: Vec<Vec<(u64, u32)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = offsets
+                    .iter()
+                    .map(|&off| scope.spawn(move || at_offset(off)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for part in parts {
+                fingerprints.extend(part);
+            }
+        } else {
+            for off in offsets {
+                fingerprints.extend(at_offset(off));
+            }
+        }
+    }
+    QueryAnalysis {
+        frames,
+        peaks,
+        fingerprints,
+    }
+}
+
+/// Fingerprints for a live query buffer, or `None` when it is too
+/// short, too quiet, or spectrally flat (no signal worth matching).
+/// This is the WS matcher's analysis step.
+pub fn query_fingerprints(samples: &[f32], threads: usize) -> Option<Vec<(u64, u32)>> {
+    if samples.len() < 8192 || fp_core::rms(samples) < fp_core::MIN_RMS {
+        return None;
+    }
+    let analysis = analyze_query_samples(samples, true, threads);
+    (!analysis.fingerprints.is_empty()).then_some(analysis.fingerprints)
+}
+
 fn analyze_with(path: &Path, query_offsets: bool) -> Result<Analysis, Box<dyn Error>> {
     let (raw, rate) = decode_mono(path)?;
-    let samples = fp_core::resample_to_11025(&raw, rate);
-    let spec = fp_core::spectrogram(&samples);
-    let peaks = fp_core::peaks(&spec, 1.0);
-    let fingerprints = if query_offsets {
-        fp_core::fingerprints_at_offsets(&samples, fp_core::QUERY_OFFSETS)
+    let resampled = fp_core::resample_to_11025(&raw, rate);
+    let samples: &[f32] = &resampled;
+    let (frames, peaks, fingerprints) = if query_offsets {
+        // Serial offsets (threads = 1): callers such as the CLI clip
+        // loop parallelise across clips instead — never nest pools.
+        let q = analyze_query_samples(samples, false, 1);
+        (q.frames, q.peaks, q.fingerprints)
     } else {
-        fp_core::fingerprints(&peaks)
+        let spec = fp_core::spectrogram(samples);
+        let peaks = fp_core::peaks(&spec, 1.0);
+        let fingerprints = fp_core::fingerprints(&peaks);
+        (spec.len(), peaks, fingerprints)
     };
     Ok(Analysis {
-        frames: spec.len(),
+        frames,
         duration_ms: raw.len() as i64 * 1000 / rate.max(1) as i64,
         raw_len: raw.len(),
         rate,
@@ -154,4 +235,3 @@ fn analyze_with(path: &Path, query_offsets: bool) -> Result<Analysis, Box<dyn Er
         fingerprints,
     })
 }
-
