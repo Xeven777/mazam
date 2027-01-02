@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use tower_http::services::{ServeDir, ServeFile};
 
 mod tracks;
 mod ws;
@@ -57,6 +58,9 @@ async fn main() {
     let n_songs = names_vec.iter().filter(|s| !s.is_empty()).count();
     eprintln!("fp-server: loaded {n_songs} songs from {store_dir:?}, listening on :{port}");
 
+    let web_dist = std::env::var("WEB_DIST").unwrap_or_else(|_| "web/dist".into());
+    let index = format!("{web_dist}/index.html");
+
     let state = Arc::new(AppState {
         store: Arc::new(Mutex::new(store)),
         db: Arc::new(Mutex::new(db)),
@@ -69,9 +73,10 @@ async fn main() {
         .route("/audio/{id}", get(get_audio))
         .route("/match", get(match_socket))
         .route("/upload", post(create_track_upload))
+        .fallback_service(ServeDir::new(&web_dist).not_found_service(ServeFile::new(index)))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await
         .expect("bind");
     axum::serve(listener, app).await.expect("serve");

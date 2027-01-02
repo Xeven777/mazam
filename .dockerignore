@@ -1,0 +1,10 @@
+.git
+target
+web/node_modules
+web/dist
+**/*.rs.bk
+*.log
+.env
+.env.*
+!.env.example
+.mazam
